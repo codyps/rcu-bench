@@ -631,6 +631,7 @@ function renderMeta() {
   add("", m.rustc ? m.rustc.replace(/ \(.*/, "") : null);
   add("", m.os);
   if (m.commit && m.repository) add("Commit", m.commit.slice(0, 7), `https://github.com/${m.repository}/commit/${m.commit}`);
+  if (m.local_rcu_commit) add("local-rcu", m.local_rcu_commit.slice(0, 7), `https://github.com/codyps/local-rcu/commit/${m.local_rcu_commit}`);
 }
 
 /* ---------- controls ---------- */

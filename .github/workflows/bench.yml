@@ -9,6 +9,9 @@ on:
     # weekly, to pick up new toolchains and runner hardware
     - cron: "17 4 * * 1"
   workflow_dispatch:
+  # sent by local-rcu's notify-rcu-bench workflow on every push to its main
+  repository_dispatch:
+    types: [local-rcu-main]
 
 permissions:
   contents: read
@@ -74,6 +77,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.id }}
+
+      # Measure local-rcu as it is on main now, not the commit Cargo.lock
+      # happens to pin; the page records which commit that was.
+      - name: Use the latest local-rcu main
+        run: |
+          cargo update -p local-rcu
+          grep -A2 '^name = "local-rcu"$' Cargo.lock | sed -n 's/^source = .*#\(.*\)"$/local-rcu: \1/p'
 
       - name: Check that every adapter behaves like a cell
         run: cargo test --release

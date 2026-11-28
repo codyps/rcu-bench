@@ -793,6 +793,15 @@ fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// The local-rcu git commit this build was measured with, from Cargo.lock.
+fn local_rcu_commit() -> Option<String> {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).ok()?;
+    let mut lines = lock.lines().skip_while(|l| *l != r#"name = "local-rcu""#);
+    let source = lines.find(|l| l.starts_with("source = "))?;
+    let commit = source.rsplit_once('#')?.1.trim_end_matches('"');
+    (!commit.is_empty()).then(|| commit.to_string())
+}
+
 fn cpu_model() -> Option<String> {
     let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
     if let Some(line) = info.lines().find(|l| l.starts_with("model name")) {
@@ -1031,6 +1040,7 @@ fn json(dir: &Path) -> bool {
             "date": command_output("date", &["-u", "+%Y-%m-%d %H:%M UTC"]),
             "commit": std::env::var("GITHUB_SHA").ok(),
             "repository": std::env::var("GITHUB_REPOSITORY").ok(),
+            "local_rcu_commit": local_rcu_commit(),
             "rustc": command_output("rustc", &["-V"]),
             "cpu": cpu_model(),
             "threads": std::thread::available_parallelism().ok().map(|n| n.get()),

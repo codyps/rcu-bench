@@ -369,8 +369,9 @@ ul.caveats li { margin-bottom: 4px; }
         allocations; a subject may need more than one per value it keeps, so the two counts differ. Each measurement runs in a
         process of its own, so that a subject with a process-wide collector starts empty. <span class="hold">◆</span>: most of those are still allocated afterwards, and would not be had the
         reader gone away first. <span class="hold">◇</span>: only the value the reader read is still allocated, typically because
-        the reader holds an <code>Arc</code> of it. <code>local-rcu-cached</code> is ◆ by design (call <code>release()</code>
-        before going idle); plain <code>local-rcu</code> keeps nothing.</li>
+        the reader holds an <code>Arc</code> of it. <code>local-rcu-cached</code> is ◇ by design: its reader stays in its read
+        section between reads and tells the writer which value it has, so the writer keeps only that one for it (call
+        <code>release()</code> before going idle to give that one back too). Plain <code>local-rcu</code> keeps nothing.</li>
       <li><span class="batch">≡</span> marks subjects that free old values in batches. Also measured: the writer publishes 100,000
         values with no reader anywhere and then stops. A subject is marked when more than a handful of allocations are still alive
         (at least 8, well short of all of them): they wait for a later write, which may never come. The count is taken again

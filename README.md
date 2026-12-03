@@ -277,9 +277,9 @@ Not included:
   measurements runs in a process of its own, because several subjects keep
   a collector for the whole process, with whatever the previous measurement
   left in it. On the results page ◆ marks subjects where the idle
-  reader keeps every value since its read alive (`local-rcu-cached`,
-  `read-copy-update`), and ◇ those where it keeps only the value it read
-  (`arc-swap-cache`, `hazarc-cache`, `arcshift`). The markdown report lists
+  reader keeps every value since its read alive (`read-copy-update`), and
+  ◇ those where it keeps only the value it read (`local-rcu-cached`,
+  `arc-swap-cache`, `hazarc-cache`, `arcshift`). The markdown report lists
   the same under "Idle readers".
 - `report` also checks for batched reclamation: with no reader at all, the
   writer publishes 100,000 values and stops. Subjects that still have a batch

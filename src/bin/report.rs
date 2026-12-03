@@ -3,8 +3,10 @@
 //!
 //! Usage: `cargo run --release --bin report [--json] [criterion-dir]`
 //!
-//! It also measures what an idle reader, and an idle writer, do to each subject: see
-//! [`left_after_writes`]. Each of those measurements runs in a process of its own.
+//! It also measures what an idle reader, and an idle writer, do to each subject (see
+//! [`left_after_writes`]), the memory that piles up while a reader stays in a read (see
+//! [`held_while_writing`]), and the memory a cell takes (see [`cell_size`]). Each of those
+//! measurements runs in a process of its own.
 
 use rcu_bench::{for_each_subject, Subject, Val};
 use serde_json::{json, Value};
@@ -13,14 +15,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Barrier};
+use std::time::{Duration, Instant};
 
 /// The system allocator, counting the allocations that are currently alive, and able to
 /// tell whether a few particular ones still are.
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// The bytes of the allocations that are currently alive, as they were asked for.
+static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+/// The most that [`LIVE`] and [`LIVE_BYTES`] have been since [`Counting::start_peak`].
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
 
 /// While set, every new allocation is added to [`WATCHED`].
 static RECORD: AtomicBool = AtomicBool::new(false);
@@ -107,7 +114,9 @@ impl Tracked {
 
 impl Counting {
     fn born(ptr: *mut u8, size: usize) {
-        LIVE.fetch_add(1, Ordering::Relaxed);
+        let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        Self::resized(size as isize);
         if ptr.is_null() {
             return;
         }
@@ -117,6 +126,32 @@ impl Counting {
         if TRACK.load(Ordering::Relaxed) {
             TRACKED.insert(ptr as usize, size);
         }
+    }
+
+    /// `by` more bytes are alive (or fewer).
+    fn resized(by: isize) {
+        let bytes = LIVE_BYTES.fetch_add(by, Ordering::Relaxed) + by;
+        PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// The allocations alive now and their bytes. The peaks start again from here.
+    fn start_peak() -> (isize, isize) {
+        let now = (
+            LIVE.load(Ordering::Relaxed),
+            LIVE_BYTES.load(Ordering::Relaxed),
+        );
+        PEAK.store(now.0, Ordering::Relaxed);
+        PEAK_BYTES.store(now.1, Ordering::Relaxed);
+        now
+    }
+
+    /// The most allocations that were alive at once since [`Counting::start_peak`], and the
+    /// most bytes (not necessarily at the same moment).
+    fn peak() -> (isize, isize) {
+        (
+            PEAK.load(Ordering::Relaxed),
+            PEAK_BYTES.load(Ordering::Relaxed),
+        )
     }
 
     /// Track every allocation made from now on, until [`Counting::values_in_live_memory`].
@@ -202,6 +237,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
+        LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         if WATCHING.load(Ordering::Relaxed) {
             Self::replace(ptr as usize, 0);
         }
@@ -227,6 +263,7 @@ unsafe impl GlobalAlloc for Counting {
             return new;
         }
         unsafe { std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size)) };
+        Self::resized(new_size as isize - layout.size() as isize);
         if WATCHING.load(Ordering::Relaxed) {
             Self::replace(ptr as usize, new as usize);
         }
@@ -415,34 +452,192 @@ fn left_after_writes<S: Subject>(stays: bool) -> Left {
     }
 }
 
+/// How long the reader of [`held_while_writing`] stays in each read.
+const HELD_HOLDS: &[Duration] = &[Duration::from_millis(1), Duration::from_millis(100)];
+
+/// The writes per second the writer of [`held_while_writing`] is paced at, the same for every
+/// subject: what piles up is then a matter of the subject, not of how fast it writes.
+const HELD_HZ: f64 = 100_000.0;
+
+/// The memory that was held at once while one reader stayed in its reads.
+struct Held {
+    /// The most allocations alive at once, above those alive before the writes.
+    peak_allocs: u64,
+    /// The most bytes allocated at once, above those allocated before the writes.
+    peak_bytes: u64,
+    /// The writes per second the writer got done.
+    write_hz: f64,
+}
+
+/// A writer that reaches less of its rate than this beside a reader that stays in its reads
+/// is said to wait for the reader. One that does writes about once per read: a hundredth of
+/// the rate with the shortest of [`HELD_HOLDS`].
+const WAITS: f64 = 0.1;
+
+impl Held {
+    /// Whether the writer stayed clearly below its rate.
+    fn writer_short(&self) -> bool {
+        self.write_hz < KEPT_UP * HELD_HZ
+    }
+
+    /// Whether the writer got next to nothing done: it waits for the reader to leave. What
+    /// it held then says nothing, because it wrote next to nothing.
+    fn writer_waits(&self) -> bool {
+        self.write_hz < WAITS * HELD_HZ
+    }
+}
+
+/// One reader reads and keeps its access to the value (guard, lock, borrow, `Arc`, ...) for
+/// `hold`, gives it up, and reads again at once. Meanwhile the writer publishes [`HELD_HZ`]
+/// values per second, for ten such reads (and half a second at least).
+///
+/// A subject that sets old values aside until the reader has left has `hold` worth of them at
+/// the end of every read. One that only keeps the value the reader has holds one. One whose
+/// writer waits for the reader holds none, and gets next to no writes done.
+fn held_while_writing<S: Subject>(hold: Duration) -> Held {
+    let (mut w, mut rs) = S::new(Val::new(0), 1);
+    let mut r = rs.pop().expect("one reader");
+    drop(rs);
+    // whatever the first writes set up is not what piles up
+    const SETUP: u64 = 1000;
+    for i in 1..=SETUP {
+        S::write(&mut w, Val::new(i));
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (reading, wait_reading) = mpsc::channel();
+    let reader = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut reading = Some(reading);
+            while !stop.load(Ordering::Relaxed) {
+                std::hint::black_box(S::read_with(&mut r, |v| {
+                    let v = v.get();
+                    if let Some(reading) = reading.take() {
+                        reading.send(()).unwrap();
+                    }
+                    let until = Instant::now() + hold;
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    v
+                }));
+            }
+        })
+    };
+    let start = Arc::new(Barrier::new(2));
+    let writer = {
+        let (start, stop) = (start.clone(), stop.clone());
+        std::thread::spawn(move || {
+            start.wait();
+            let t = Instant::now();
+            let interval = Duration::from_secs_f64(1.0 / HELD_HZ);
+            let writes = rcu_bench::paced_writes::<S>(&mut w, interval, &stop);
+            // the writer's handle is handed back, to outlive the reader
+            (writes, t.elapsed(), w)
+        })
+    };
+
+    wait_reading.recv().unwrap();
+    let (allocs, bytes) = Counting::start_peak();
+    start.wait();
+    std::thread::sleep((10 * hold).max(Duration::from_millis(500)));
+    let (peak_allocs, peak_bytes) = Counting::peak();
+
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    let (writes, took, w) = writer.join().unwrap();
+    drop(w);
+    Held {
+        peak_allocs: (peak_allocs - allocs).max(0) as u64,
+        peak_bytes: (peak_bytes - bytes).max(0) as u64,
+        write_hz: writes as f64 / took.as_secs_f64(),
+    }
+}
+
+/// How many cells [`cell_size`] makes.
+const SIZE_CELLS: usize = 10_000;
+
+/// What one of many cells takes, with what its one reader keeps for it.
+struct CellSize {
+    /// Bytes allocated per cell.
+    bytes: f64,
+    /// Allocations per cell.
+    allocs: f64,
+}
+
+/// Makes [`SIZE_CELLS`] cells for one reader, reads each of them once, and divides what that
+/// allocated by their number: the cell, its value, and the handles the writer and the reader
+/// keep for it.
+fn cell_size<S: Subject>() -> CellSize {
+    // whatever the first cell sets up for the whole process or for this thread
+    let mut first = S::new_cells(1);
+    std::hint::black_box(S::read_cell(&mut first, 0));
+
+    let (allocs, bytes) = Counting::start_peak();
+    let mut cells = S::new_cells(SIZE_CELLS);
+    for i in 0..SIZE_CELLS {
+        std::hint::black_box(S::read_cell(&mut cells, i));
+    }
+    let (allocs, bytes) = (
+        LIVE.load(Ordering::Relaxed) - allocs,
+        LIVE_BYTES.load(Ordering::Relaxed) - bytes,
+    );
+    drop(cells);
+    drop(first);
+    CellSize {
+        bytes: bytes.max(0) as f64 / SIZE_CELLS as f64,
+        allocs: allocs.max(0) as f64 / SIZE_CELLS as f64,
+    }
+}
+
 /// The argument that makes this program run one probe and print its result, instead of
-/// writing a report: `--probe <subject> <idle|alone>`.
+/// writing a report: `--probe <subject> <idle|alone|cells|held:MICROSECONDS>`.
 const PROBE_ARG: &str = "--probe";
 
+/// Runs one probe of the subject `S` in this process. `None` if there is no such probe.
+fn probe_of<S: Subject>(case: &str) -> Option<Value> {
+    if let Some(us) = case.strip_prefix("held:") {
+        let held = held_while_writing::<S>(Duration::from_micros(us.parse().ok()?));
+        return Some(json!({
+            "peak_allocs": held.peak_allocs,
+            "peak_bytes": held.peak_bytes,
+            "write_hz": held.write_hz,
+        }));
+    }
+    if case == "cells" {
+        let size = cell_size::<S>();
+        return Some(json!({ "bytes": size.bytes, "allocs": size.allocs }));
+    }
+    let left = match case {
+        "idle" => left_after_writes::<S>(true),
+        "alone" => left_after_writes::<S>(false),
+        _ => return None,
+    };
+    Some(json!({
+        "retained": left.retained,
+        "read_value": left.read_value,
+        "retained_later": left.retained_later,
+        "values": left.values,
+    }))
+}
+
 /// Runs one probe in this process and prints the result as JSON.
-fn probe_here(subject: &str, stays: bool) {
-    let mut left = None;
+fn probe_here(subject: &str, case: &str) {
+    let mut result = None;
     macro_rules! one {
         ($t:ty) => {
             if <$t as Subject>::NAME == subject {
-                left = Some(left_after_writes::<$t>(stays));
+                result = probe_of::<$t>(case);
             }
         };
     }
     for_each_subject!(one);
-    let Some(left) = left else {
-        eprintln!("no subject called {subject}");
+    let Some(result) = result else {
+        eprintln!("no subject called {subject}, or no probe called {case}");
         std::process::exit(2);
     };
-    println!(
-        "{}",
-        json!({
-            "retained": left.retained,
-            "read_value": left.read_value,
-            "retained_later": left.retained_later,
-            "values": left.values,
-        })
-    );
+    println!("{result}");
 }
 
 /// Runs one probe in a process of its own.
@@ -451,19 +646,24 @@ fn probe_here(subject: &str, stays: bool) {
 /// old values it has not freed yet. In one process, each probe would start with whatever the
 /// probes before it left there, and count some of it as its own (or free it, and come out with
 /// fewer allocations than it started with).
-fn probe(subject: &str, stays: bool) -> Left {
+fn probe(subject: &str, case: &str) -> Value {
     let exe = std::env::current_exe().expect("path of this program");
     let out = Command::new(exe)
-        .args([PROBE_ARG, subject, if stays { "idle" } else { "alone" }])
+        .args([PROBE_ARG, subject, case])
         .stderr(Stdio::inherit())
         .output()
         .expect("run the probe");
     assert!(
         out.status.success(),
-        "probe of {subject} failed: {}",
+        "probe {case} of {subject} failed: {}",
         out.status
     );
-    let v: Value = serde_json::from_slice(&out.stdout).expect("probe output");
+    serde_json::from_slice(&out.stdout).expect("probe output")
+}
+
+/// What is left after the writes past a reader that `stays`, or one that is gone.
+fn probe_left(subject: &str, stays: bool) -> Left {
+    let v = probe(subject, if stays { "idle" } else { "alone" });
     let count = |k: &str| v[k].as_u64().expect("probe output");
     Left {
         retained: count("retained"),
@@ -473,13 +673,48 @@ fn probe(subject: &str, stays: bool) -> Left {
     }
 }
 
+/// What every subject holds while a reader stays in its reads for each of [`HELD_HOLDS`], in
+/// the order of [`rcu_bench::subjects`].
+fn held_all() -> Vec<Vec<Held>> {
+    rcu_bench::subjects()
+        .iter()
+        .map(|s| {
+            HELD_HOLDS
+                .iter()
+                .map(|hold| {
+                    let v = probe(s.name, &format!("held:{}", hold.as_micros()));
+                    Held {
+                        peak_allocs: v["peak_allocs"].as_u64().expect("probe output"),
+                        peak_bytes: v["peak_bytes"].as_u64().expect("probe output"),
+                        write_hz: v["write_hz"].as_f64().expect("probe output"),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// What a cell of every subject takes, in the order of [`rcu_bench::subjects`].
+fn cell_size_all() -> Vec<CellSize> {
+    rcu_bench::subjects()
+        .iter()
+        .map(|s| {
+            let v = probe(s.name, "cells");
+            CellSize {
+                bytes: v["bytes"].as_f64().expect("probe output"),
+                allocs: v["allocs"].as_f64().expect("probe output"),
+            }
+        })
+        .collect()
+}
+
 /// What an idle reader does to every subject, in the order of [`rcu_bench::subjects`].
 fn idle_all() -> Vec<Idle> {
     rcu_bench::subjects()
         .iter()
         .map(|s| Idle {
-            alone: probe(s.name, false),
-            idle: probe(s.name, true),
+            alone: probe_left(s.name, false),
+            idle: probe_left(s.name, true),
         })
         .collect()
 }
@@ -499,6 +734,8 @@ struct Group {
     writer_threads: u32,
     /// Whether the readers are busy, and so need a CPU each.
     readers_busy: bool,
+    /// Whether the group is measured for numbers of cells (N) instead of readers (R).
+    cells: bool,
 }
 
 /// The CPUs of this machine.
@@ -516,6 +753,7 @@ const GROUPS: &[Group] = &[
         paced: false,
         writer_threads: 0,
         readers_busy: true,
+        cells: false,
     },
     Group {
         id: "read-writer",
@@ -525,6 +763,7 @@ const GROUPS: &[Group] = &[
         paced: false,
         writer_threads: 1,
         readers_busy: true,
+        cells: false,
     },
     Group {
         id: "read-paced",
@@ -534,6 +773,7 @@ const GROUPS: &[Group] = &[
         paced: true,
         writer_threads: 1,
         readers_busy: true,
+        cells: false,
     },
     Group {
         id: "write",
@@ -543,6 +783,7 @@ const GROUPS: &[Group] = &[
         paced: false,
         writer_threads: 1,
         readers_busy: true,
+        cells: false,
     },
     Group {
         id: "write-idle",
@@ -553,6 +794,7 @@ const GROUPS: &[Group] = &[
         paced: false,
         writer_threads: 1,
         readers_busy: false,
+        cells: false,
     },
     Group {
         id: "write-held",
@@ -563,6 +805,19 @@ const GROUPS: &[Group] = &[
         paced: false,
         writer_threads: 1,
         readers_busy: true,
+        cells: false,
+    },
+    Group {
+        id: "read-cells",
+        title: "Read one of many cells",
+        desc: "One reader and N cells. It reads one cell after the other, in no order, and \
+               which one comes next depends on the value just read: with many cells, most of \
+               what a read touches is not in the nearest cache. No writer.",
+        op: "read",
+        paced: false,
+        writer_threads: 0,
+        readers_busy: false,
+        cells: true,
     },
 ];
 
@@ -830,7 +1085,8 @@ fn markdown(dir: &Path) -> bool {
         found = true;
         let (title, desc) = g.text(g.write_hz(dir));
         println!("### {title}\n\n{desc} Time per {}.\n", g.op);
-        let head: Vec<_> = counts.iter().map(|c| format!("R = {c}")).collect();
+        let axis = if g.cells { "N" } else { "R" };
+        let head: Vec<_> = counts.iter().map(|c| format!("{axis} = {c}")).collect();
         println!("| Subject | {} |", head.join(" | "));
         println!("|---|{}", "---:|".repeat(counts.len()));
         let mut short = Vec::new();
@@ -916,6 +1172,64 @@ fn markdown(dir: &Path) -> bool {
         }
     }
     if found {
+        println!("### Memory held while a reader stays in a read\n");
+        println!(
+            "One reader reads and keeps its access to the value for a fixed time, gives it up, \
+             and reads again at once. Meanwhile the writer publishes {} values per second, the \
+             same for every subject. \"Allocations\" and \"bytes\" are the most that were \
+             alive at once above what was there before the writes, \"writes/s\" what the \
+             writer got done. A subject that sets old values aside until the reader has left \
+             holds more the longer the reader stays. † marks a writer that did not reach the \
+             rate, ‡ one that waits for the reader: it holds nothing because it writes next to \
+             nothing.\n",
+            fmt_count(HELD_HZ)
+        );
+        let holds: Vec<String> = HELD_HOLDS
+            .iter()
+            .map(|h| format!("{} ms", h.as_secs_f64() * 1e3))
+            .collect();
+        let head: Vec<String> = holds
+            .iter()
+            .map(|h| format!("Allocations, {h} | Bytes, {h} | Writes/s, {h}"))
+            .collect();
+        println!("| Subject | {} |", head.join(" | "));
+        println!("|---|{}", "---:|".repeat(3 * holds.len()));
+        for (s, held) in rcu_bench::subjects().iter().zip(held_all()) {
+            let cells: Vec<String> = held
+                .iter()
+                .map(|h| {
+                    let mark = if h.writer_waits() {
+                        " ‡"
+                    } else if h.writer_short() {
+                        " †"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} | {} | {}{mark}",
+                        fmt_count(h.peak_allocs as f64),
+                        fmt_count(h.peak_bytes as f64),
+                        fmt_count(h.write_hz)
+                    )
+                })
+                .collect();
+            println!("| `{}` | {} |", s.name, cells.join(" | "));
+        }
+        println!();
+
+        println!("### Memory per cell\n");
+        println!(
+            "What {} cells allocate, for each of them: the cell, its value (32 bytes), and the \
+             handles its writer and its one reader keep for it.\n",
+            fmt_count(SIZE_CELLS as f64)
+        );
+        println!("| Subject | Bytes | Allocations |");
+        println!("|---|---:|---:|");
+        for (s, size) in rcu_bench::subjects().iter().zip(cell_size_all()) {
+            println!("| `{}` | {:.0} | {:.0} |", s.name, size.bytes, size.allocs);
+        }
+        println!();
+
         println!("### Idle readers and idle writers\n");
         println!(
             "The writer publishes a value, one reader reads it and then does nothing, and the \
@@ -966,7 +1280,23 @@ fn json(dir: &Path) -> bool {
     let subjects: Vec<Value> = rcu_bench::subjects()
         .into_iter()
         .zip(idle_all())
-        .map(|(s, idle)| {
+        .zip(held_all())
+        .zip(cell_size_all())
+        .map(|(((s, idle), held), cell)| {
+            let holds: serde_json::Map<_, _> = HELD_HOLDS
+                .iter()
+                .zip(&held)
+                .map(|(hold, h)| {
+                    let v = json!({
+                        "peak_allocs": h.peak_allocs,
+                        "peak_bytes": h.peak_bytes,
+                        "write_hz": h.write_hz,
+                        "writer_short": h.writer_short(),
+                        "writer_waits": h.writer_waits(),
+                    });
+                    (hold.as_micros().to_string(), v)
+                })
+                .collect();
             let mut results = serde_json::Map::new();
             for g in GROUPS {
                 let by_readers: serde_json::Map<_, _> = estimates(dir, g.id, s.name)
@@ -1018,6 +1348,8 @@ fn json(dir: &Path) -> bool {
                     "rest_ms": REST.as_millis() as u64,
                     "reclaim": idle.reclaim().id(),
                 },
+                "held": { "target_hz": HELD_HZ, "holds": holds },
+                "cell": { "bytes": cell.bytes, "allocs": cell.allocs, "cells": SIZE_CELLS },
                 "results": results,
             })
         })
@@ -1030,6 +1362,7 @@ fn json(dir: &Path) -> bool {
             json!({
                 "id": g.id, "title": title, "desc": desc, "op": g.op, "write_hz": write_hz,
                 "writer_threads": g.writer_threads, "readers_busy": g.readers_busy,
+                "axis": if g.cells { "cells" } else { "readers" },
             })
         })
         .collect();
@@ -1057,10 +1390,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == PROBE_ARG) {
         let [_, subject, case] = args.as_slice() else {
-            eprintln!("usage: report {PROBE_ARG} <subject> <idle|alone>");
+            eprintln!("usage: report {PROBE_ARG} <subject> <idle|alone|cells|held:MICROSECONDS>");
             std::process::exit(2);
         };
-        probe_here(subject, case == "idle");
+        probe_here(subject, case);
         return;
     }
 

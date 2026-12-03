@@ -13,6 +13,7 @@ impl Subject for ArcSwap {
         "ArcSwap::load (a Guard, usually without touching the reference count).";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::from_pointee(init), readers)
@@ -38,6 +39,7 @@ impl Subject for ArcSwapLoadFull {
     const DESC: &'static str = "ArcSwap::load_full (an owned Arc).";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::from_pointee(init), readers)
@@ -63,6 +65,7 @@ impl Subject for ArcSwapCache {
     const DESC: &'static str = "A Cache per reader.";
     type Writer = Arc<Cell>;
     type Reader = ::arc_swap::cache::Cache<Arc<Cell>, Arc<Val>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let (w, rs) = super::share(Cell::from_pointee(init), readers);

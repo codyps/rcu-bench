@@ -8,6 +8,7 @@ impl Subject for KeepcalmRcu {
     const DESC: &'static str = "SharedMut::new_rcu, read, set (a parking_lot RwLock<Arc<T>>).";
     type Writer = ::keepcalm::SharedMut<Val>;
     type Reader = ::keepcalm::SharedMut<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::keepcalm::SharedMut::new_rcu(init);

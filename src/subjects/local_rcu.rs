@@ -8,6 +8,7 @@ impl Subject for LocalRcu {
     const DESC: &'static str = "Reader::read, Writer::write.";
     type Writer = ::local_rcu::Writer<Val>;
     type Reader = ::local_rcu::Reader<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::local_rcu::Writer::new(Box::new(init));
@@ -36,6 +37,7 @@ impl Subject for LocalRcuCached {
         "cached::CachedReader::read (stays in its read section between reads), Writer::write.";
     type Writer = ::local_rcu::Writer<Val>;
     type Reader = ::local_rcu::cached::CachedReader<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::local_rcu::Writer::new(Box::new(init));
@@ -79,6 +81,7 @@ impl Subject for LocalRcuBatched {
         "Reader::read, Writer::write_nosync (a pointer store that leaves the readers alone); old values are scanned for and collected in batches (try_sync) once every 128 writes.";
     type Writer = BatchedWriter;
     type Reader = ::local_rcu::Reader<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let writer = ::local_rcu::Writer::new(Box::new(init));

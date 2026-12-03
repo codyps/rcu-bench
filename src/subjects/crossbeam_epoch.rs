@@ -22,6 +22,7 @@ impl Subject for CrossbeamEpoch {
         "Atomic<T> in the global collector; pin per read, defer_destroy per write.";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell(Atomic::new(init)), readers)

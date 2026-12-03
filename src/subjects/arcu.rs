@@ -13,6 +13,7 @@ impl Subject for Arcu {
     const DESC: &'static str = "Atomic Arcu with the global, thread-local epoch counter pool.";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::new(init, GlobalEpochCounterPool), readers)

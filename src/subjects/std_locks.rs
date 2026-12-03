@@ -12,6 +12,7 @@ impl Subject for RwLockVal {
     const DESC: &'static str = "Arc<RwLock<T>>, read in place under the lock.";
     type Writer = Arc<RwLock<Val>>;
     type Reader = Arc<RwLock<Val>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(RwLock::new(init), readers)
@@ -37,6 +38,7 @@ impl Subject for RwLockArc {
     const DESC: &'static str = "RwLock<Arc<T>>, clone the Arc under the lock.";
     type Writer = Arc<RwLock<Arc<Val>>>;
     type Reader = Arc<RwLock<Arc<Val>>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(RwLock::new(Arc::new(init)), readers)
@@ -64,6 +66,7 @@ impl Subject for MutexArc {
     const DESC: &'static str = "Mutex<Arc<T>>, clone the Arc under the lock.";
     type Writer = Arc<Mutex<Arc<Val>>>;
     type Reader = Arc<Mutex<Arc<Val>>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Mutex::new(Arc::new(init)), readers)

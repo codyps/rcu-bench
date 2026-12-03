@@ -23,6 +23,7 @@ impl Subject for LeftRight {
     const DESC: &'static str = "The value is the data structure and the only operation replaces it; append + publish per write.";
     type Writer = WriteHandle<Slot, Val>;
     type Reader = ReadHandle<Slot>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let (w, r) = ::left_right::new_from_empty::<Slot, Val>(Slot(init));

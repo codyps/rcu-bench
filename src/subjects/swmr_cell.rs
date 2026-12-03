@@ -8,6 +8,7 @@ impl Subject for SwmrCell {
     const DESC: &'static str = "LocalReader::pin, SwmrCell::store.";
     type Writer = ::swmr_cell::SwmrCell<Val>;
     type Reader = ::swmr_cell::LocalReader<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::swmr_cell::SwmrCell::new(init);
@@ -36,6 +37,7 @@ impl Subject for SwmrCellReadPreferred {
         "swmr-cell built with read_preferred(): moves the barrier cost from readers to the writer.";
     type Writer = ::swmr_cell::SwmrCell<Val, true>;
     type Reader = ::swmr_cell::LocalReader<Val, true>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::swmr_cell::SwmrCell::builder()

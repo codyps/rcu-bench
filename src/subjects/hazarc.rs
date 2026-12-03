@@ -11,6 +11,7 @@ impl Subject for Hazarc {
     const DESC: &'static str = "AtomicArc::load.";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::new(Arc::new(init)), readers)
@@ -36,6 +37,7 @@ impl Subject for HazarcCache {
     const DESC: &'static str = "A Cache per reader.";
     type Writer = Arc<Cell>;
     type Reader = ::hazarc::Cache<Arc<Cell>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let (w, rs) = super::share(Cell::new(Arc::new(init)), readers);

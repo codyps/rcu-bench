@@ -8,6 +8,7 @@ impl Subject for ArcShift {
     const DESC: &'static str = "ArcShift::get (&mut), update.";
     type Writer = ::arcshift::ArcShift<Val>;
     type Reader = ::arcshift::ArcShift<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let w = ::arcshift::ArcShift::new(init);

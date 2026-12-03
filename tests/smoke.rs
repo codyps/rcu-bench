@@ -63,6 +63,28 @@ fn concurrent<S: Subject>() {
     }
 }
 
+/// Every one of many cells holds its own number.
+fn cells<S: Subject>() {
+    const CELLS: usize = 300;
+    let mut cells = S::new_cells(CELLS);
+    for round in 0..2 {
+        for i in 0..CELLS {
+            let v = S::read_cell(&mut cells, i);
+            assert_eq!(v, i as u64, "{}: cell {i}, round {round}", S::NAME);
+        }
+    }
+}
+
+#[test]
+fn every_subject_cells() {
+    macro_rules! one {
+        ($t:ty) => {
+            cells::<$t>();
+        };
+    }
+    for_each_subject!(one);
+}
+
 #[test]
 fn every_subject_sequential() {
     macro_rules! one {

@@ -2,7 +2,7 @@
 //!
 //! Every crate is wrapped in a [`Subject`], which reduces it to the three operations all of
 //! them share: create a cell with some reader handles, read the current value, and publish a
-//! new value.
+//! new value. For the benchmark of many cells it also says what a thread keeps to read them all.
 
 pub mod subjects;
 
@@ -111,6 +111,90 @@ pub trait Subject: 'static {
 
     /// Publish a new value.
     fn write(w: &mut Self::Writer, v: Val);
+
+    /// Many cells that one thread reads: what that thread keeps to read any of them. Most
+    /// subjects have a reader handle per cell here ([`PerCell`], through [`per_cell!`]). One
+    /// that a program would give something for all of its cells together (a collector, a hazard
+    /// pointer) has that once.
+    type Cells: Send + 'static;
+
+    /// Create `n` cells for one reading thread. Cell `i` holds `Val::new(i)`. Every cell is an
+    /// allocation of its own, the way it would be as a part of whatever it belongs to, and
+    /// they are made in the order of their numbers.
+    fn new_cells(n: usize) -> Self::Cells;
+
+    /// Read the current value of cell `i` and look at it.
+    fn read_cell(cells: &mut Self::Cells, i: usize) -> u64;
+}
+
+/// Many cells of a subject that has nothing to share among them: a writer and a reader handle
+/// for each.
+pub struct PerCell<S: Subject> {
+    /// The reader of every cell. Before the writers, to be dropped before them: some subjects
+    /// stop handing out values once the writer is gone.
+    pub readers: Vec<S::Reader>,
+    _writers: Vec<S::Writer>,
+}
+
+impl<S: Subject> PerCell<S> {
+    pub fn new(n: usize) -> Self {
+        let mut readers = Vec::with_capacity(n);
+        let mut writers = Vec::with_capacity(n);
+        for i in 0..n {
+            let (w, mut rs) = S::new(Val::new(i as u64), 1);
+            readers.push(rs.pop().expect("one reader"));
+            writers.push(w);
+        }
+        PerCell {
+            readers,
+            _writers: writers,
+        }
+    }
+}
+
+/// The many cells of a [`Subject`] as a [`PerCell`]: goes into its `impl Subject`.
+#[macro_export]
+macro_rules! per_cell {
+    () => {
+        type Cells = $crate::PerCell<Self>;
+
+        fn new_cells(n: usize) -> Self::Cells {
+            $crate::PerCell::new(n)
+        }
+
+        #[inline]
+        fn read_cell(cells: &mut Self::Cells, i: usize) -> u64 {
+            Self::read(&mut cells.readers[i])
+        }
+    };
+}
+
+/// Publishes once per `interval` until `stop`, spinning in between. The times to write at are
+/// fixed from the start, so a writer that falls behind (it was descheduled, or one write took
+/// long) writes without a pause until it has caught up: what is the same for every subject is
+/// the number of writes the readers see. A writer that is always behind never pauses.
+/// Returns the number of writes.
+pub fn paced_writes<S: Subject>(
+    w: &mut S::Writer,
+    interval: std::time::Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> u64 {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let mut writes = 0;
+    let mut next = Instant::now();
+    loop {
+        next += interval;
+        while Instant::now() < next && !stop.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+        if stop.load(Ordering::Relaxed) {
+            return writes;
+        }
+        writes += 1;
+        S::write(w, Val::new(writes));
+    }
 }
 
 /// All subjects, in the order of [`for_each_subject`].

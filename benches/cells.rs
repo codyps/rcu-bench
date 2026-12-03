@@ -13,7 +13,13 @@
 //! - `write-idle`:  the writer, while R readers do nothing: each has read once, on a thread
 //!   of its own that then sleeps, and keeps its handle
 //!
-//! Benchmark ids are `<group>/<subject>/<R>`.
+//! One more group has a single reader and many cells instead:
+//!
+//! - `read-cells`:  one reader reads one of N cells after the other, in no order, so that most
+//!   of what a read touches has to come from further away than the nearest cache
+//!   (`RCU_BENCH_MAX_CELLS` caps N, 100000 by default)
+//!
+//! Benchmark ids are `<group>/<subject>/<R>`, or `<group>/<subject>/<N>` for `read-cells`.
 //!
 //! `RCU_BENCH_MAX_READERS` caps R. By default it is the number of CPUs (at most 8). The
 //! groups with a writer stop one short of the cap, so that the writer has a CPU of its own.
@@ -50,7 +56,7 @@
 
 use criterion::measurement::WallTime;
 use criterion::{criterion_group, BenchmarkGroup, BenchmarkId, Criterion};
-use rcu_bench::{for_each_subject, Subject, Val};
+use rcu_bench::{for_each_subject, paced_writes, Subject, Val};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +105,18 @@ fn idle_counts() -> Vec<usize> {
         Err(_) => 64,
     };
     [1, 4, 16, 64].into_iter().filter(|&r| r <= max).collect()
+}
+
+/// The numbers of cells to measure in `read-cells`.
+fn cell_counts() -> Vec<usize> {
+    let max = match std::env::var("RCU_BENCH_MAX_CELLS") {
+        Ok(v) => v.parse().expect("RCU_BENCH_MAX_CELLS must be a number"),
+        Err(_) => 100_000,
+    };
+    [1, 1_000, 10_000, 100_000, 1_000_000]
+        .into_iter()
+        .filter(|&n| n <= max)
+        .collect()
 }
 
 /// The time from one write to the next, for a rate read from the environment.
@@ -180,27 +198,6 @@ fn write_beside_criterion(
         .and_then(|()| std::fs::write(dir.join(file), doc.to_string()));
     if let Err(e) = written {
         eprintln!("cannot write {}: {e}", dir.join(file).display());
-    }
-}
-
-/// Publishes once per `interval` until `stop`, spinning in between. The times to write at are
-/// fixed from the start, so a writer that falls behind (it was descheduled, or one write took
-/// long) writes without a pause until it has caught up: what is the same for every subject is
-/// the number of writes the readers see. A writer that is always behind never pauses.
-/// Returns the number of writes.
-fn paced_writes<S: Subject>(w: &mut S::Writer, interval: Duration, stop: &AtomicBool) -> u64 {
-    let mut writes = 0;
-    let mut next = Instant::now();
-    loop {
-        next += interval;
-        while Instant::now() < next && !stop.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
-        if stop.load(Ordering::Relaxed) {
-            return writes;
-        }
-        writes += 1;
-        S::write(w, Val::new(writes));
     }
 }
 
@@ -504,6 +501,48 @@ fn run_write_idle<S: Subject>(iters: u64, idle: usize) -> Duration {
     elapsed
 }
 
+/// One thread does `iters` reads, each of one of the `n` cells in `cells`. Returns the time
+/// they took.
+///
+/// Which cell is read next depends on the value that was just read. So a read cannot start
+/// before the one before it is done, and the time per read is the time one read takes from
+/// start to end: with the cells in no order, the processor would otherwise work on a dozen
+/// reads at once, and wait for the memory of all of them together.
+fn run_read_cells<S: Subject>(cells: &mut S::Cells, n: usize, iters: u64) -> Duration {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut i = 0;
+    let t = Instant::now();
+    for _ in 0..iters {
+        // xorshift64, stirred with the value read
+        x ^= S::read_cell(cells, i);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        i = (((x >> 32) * n as u64) >> 32) as usize;
+    }
+    black_box(x);
+    t.elapsed()
+}
+
+/// The `read-cells` group: every subject for every number of cells.
+fn cells_group(c: &mut Criterion, name: &str, counts: &[usize]) {
+    let mut g = c.benchmark_group(name);
+    macro_rules! one {
+        ($t:ty) => {
+            for &n in counts {
+                // made (and dropped again) only if the benchmark runs
+                let mut cells = None;
+                g.bench_function(BenchmarkId::new(<$t as Subject>::NAME, n), |b| {
+                    let cells = cells.get_or_insert_with(|| <$t as Subject>::new_cells(n));
+                    b.iter_custom(|iters| run_read_cells::<$t>(cells, n, iters))
+                });
+            }
+        };
+    }
+    for_each_subject!(one);
+    g.finish();
+}
+
 fn read_one<S: Subject>(
     g: &mut BenchmarkGroup<'_, WallTime>,
     group: &str,
@@ -608,6 +647,9 @@ fn benches(c: &mut Criterion) {
     write_group(c, "write-idle", &idle_counts(), ReaderLoad::Idle);
     let held = ReaderLoad::Held(rcu_bench::hold_time());
     write_group(c, "write-held", &beside_writer, held);
+    // Last: what a subject keeps for the whole process (a thread's entry in a collector, the
+    // allocator's free lists after a hundred thousand cells) is then not there for the others.
+    cells_group(c, "read-cells", &cell_counts());
 }
 
 criterion_group! {

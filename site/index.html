@@ -180,6 +180,25 @@ td span.short { margin-left: 0.25em; }
 #tip th:first-child, #tip td:first-child { padding-left: 0; color: var(--muted); font-weight: 400; }
 #tip tr.cur td { font-weight: 650; color: var(--ink); }
 
+#held svg { display: block; width: 100%; overflow: visible; }
+#held text { font: 12.5px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink-2); }
+#held .tick { fill: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+#held .name { fill: var(--ink); }
+#held .name.self { font-weight: 700; }
+#held .val { fill: var(--ink); font-variant-numeric: tabular-nums; }
+#held .val.dim { fill: var(--ink-2); }
+#held .head { fill: var(--muted); font-size: 11.5px; }
+#held .row { cursor: pointer; outline: none; }
+#held .row .bg { fill: transparent; }
+#held .row:hover .bg, #held .row:focus-visible .bg { fill: var(--wash); }
+#held .row.pinned .bg { fill: var(--pin); }
+#held .row:focus-visible .bg { stroke: var(--accent); stroke-width: 2; }
+#held .grid { stroke: var(--grid); stroke-width: 1; }
+#held .base { stroke: var(--axis); stroke-width: 1; }
+#held .dot { stroke: var(--surface); stroke-width: 2; }
+#held .none { fill: var(--surface); stroke-width: 1.5; }
+#held .rule { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 3 3; }
+
 .tablewrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { padding: 6px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
@@ -279,6 +298,18 @@ ul.caveats li { margin-bottom: 4px; }
       <p class="note" id="dist-note"></p>
     </section>
 
+    <section class="card" id="held-card" aria-labelledby="held-title" hidden>
+      <div class="card-head">
+        <div>
+          <h3 id="held-title"></h3>
+          <p id="held-desc"></p>
+        </div>
+        <div class="seg" id="holds" role="group" aria-label="How long the reader stays in each read"></div>
+      </div>
+      <div id="held"></div>
+      <p class="note" id="held-note"></p>
+    </section>
+
     <section class="card" aria-labelledby="scaling-title">
       <div class="card-head">
         <div>
@@ -287,7 +318,7 @@ ul.caveats li { margin-bottom: 4px; }
         </div>
         <div class="seg" id="modes" role="group" aria-label="What the vertical axis shows">
           <button type="button" data-mode="abs">Time per operation</button>
-          <button type="button" data-mode="rel">Relative to fewest readers</button>
+          <button type="button" data-mode="rel" id="mode-rel">Relative to fewest readers</button>
         </div>
       </div>
       <div id="scaling"></div>
@@ -349,6 +380,22 @@ ul.caveats li { margin-bottom: 4px; }
       <li><span class="copy">Copy</span> marks subjects that can only hold <code>Copy</code> values (plain data with no pointers,
         nothing that owns memory). A read copies the whole value out instead of borrowing it. That is fast for the four
         <code>u64</code>s used here, costs more the larger the value, and rules out a <code>Vec</code>, a <code>String</code> or a map.</li>
+      <li>“Write beside readers that hold on” times the writes, and the chart below it shows what they left in memory. That is
+        measured apart from the timings, with one reader that stays in each read for much longer (1 ms, or 100 ms) and a
+        writer that is held to 100,000 writes per second for every subject. What is counted is the most memory that was
+        allocated at once, above what was there before the writes. A subject that sets old values aside until the reader has
+        left holds more the longer the reader stays. One that only keeps the value the reader has holds the same little
+        whatever the reader does. One whose writer waits for the reader holds nothing, because it writes about once per
+        read: such subjects are listed after the others, below a dashed line. <span class="short">†</span> marks a writer
+        that did not reach the rate. Each of these runs in a
+        process of its own and lasts ten such reads, half a second at least.</li>
+      <li>“Read one of many cells” has one reader, no writer, and many cells instead of one: each cell is an allocation of its
+        own with a value of its own, and the reader has a handle for each of them (a subject that would share something among
+        all cells, a collector or a hazard pointer, has that once). The reader reads one cell after the other in no order, and
+        which one comes next depends on the value it just read, so no read can start before the one before it is done. With
+        one cell this is “Read” with one reader, plus the few steps that pick the next cell. With many, the cell, the value
+        and whatever else a read touches are no longer in the nearest cache, and a read costs as many trips to memory as it
+        touches places: the fewer and the smaller they are, the less. The table there also has what a cell allocates.</li>
       <li><code>baseline-leak</code> never frees anything. It is the floor, not a contender.</li>
     </ul>
   </div>
@@ -381,6 +428,7 @@ const state = {
   run: 0,
   op: "read-writer",
   readers: null,
+  hold: null,
   stat: "median",
   scale: "log",
   timing: "corrected",
@@ -507,7 +555,42 @@ function marks(s, make) {
 }
 const svgMark = (cls, glyph) => svg("tspan", { class: cls, dx: 5 }, glyph);
 const htmlMark = (cls, glyph) => el("span", { class: cls }, glyph);
-const readersLabel = (r) => (r === 0 ? "no readers" : r === 1 ? "1 reader" : `${r} readers`);
+/* A group is measured for numbers of readers, or (`axis` is "cells") for numbers of cells that
+   one reader reads. Older results only have groups of the first sort. */
+const byCells = () => { const g = state.runs.length ? group() : null; return !!g && g.axis === "cells"; };
+const readersLabel = (r) => (byCells() ? (r === 1 ? "1 cell" : `${fmtCount(r)} cells`)
+  : r === 0 ? "no readers" : r === 1 ? "1 reader" : `${r} readers`);
+/* a number of cells in short: 1k, 100k, 1M */
+const shortCount = (n) => (n >= 1e6 ? +(n / 1e6).toPrecision(3) + "M" : n >= 1e3 ? +(n / 1e3).toPrecision(3) + "k" : String(n));
+function fmtBytes(b) {
+  if (b >= 1e9) return +(b / 1e9).toPrecision(3) + " GB";
+  if (b >= 1e6) return +(b / 1e6).toPrecision(3) + " MB";
+  if (b >= 1e3) return +(b / 1e3).toPrecision(3) + " kB";
+  return `${Math.round(b)} B`;
+}
+const plural = (n, word) => `${fmtCount(n)} ${word}${n === 1 ? "" : "s"}`;
+/* `cell` is measured by the report tool: what each of `cells` cells allocates (`bytes` in
+   `allocs` allocations), with the handles of its writer and of one reader. Older results lack it. */
+const cellText = (s) => (!s.cell ? null : `${fmtBytes(s.cell.bytes)} in ${plural(Math.round(s.cell.allocs), "allocation")}: the cell, its value (32 bytes), and the handles of its writer and of one reader`);
+/* `held` is measured by the report tool: one reader stays in each read for a fixed time while
+   the writer publishes `target_hz` values per second. `holds` has, by that time in
+   microseconds, the most allocations and bytes that were alive at once above what was there
+   before the writes (`peak_allocs`, `peak_bytes`), the writes per second the writer got done
+   (`write_hz`), whether that was short of the rate (`writer_short`), and whether it was next to
+   nothing, because the writer waits for the reader to leave (`writer_waits`). Older results
+   lack it. */
+const heldAt = (s, h) => (s.held && s.held.holds && s.held.holds[h == null ? state.hold : h]) || null;
+function holdTimes() {
+  const s = run().subjects.find((s) => s.held && s.held.holds);
+  return s ? Object.keys(s.held.holds).map(Number).sort((a, b) => a - b) : [];
+}
+const fmtHold = (us) => (us >= 1000 ? `${+(us / 1000).toPrecision(3)} ms` : `${us} µs`);
+function heldText(s, h) {
+  const v = heldAt(s, h);
+  if (!v) return null;
+  return `${fmtBytes(v.peak_bytes)} in ${plural(v.peak_allocs, "allocation")} at most, and ${fmtRate(v.write_hz)} writes per second`
+    + (v.writer_short ? ` instead of ${fmtRate(s.held.target_hz)}` : "") + (v.writer_waits ? ": the writer waits for the reader" : "");
+}
 
 /* ---------- data access ---------- */
 const run = () => state.runs[state.run];
@@ -609,7 +692,7 @@ function clockCost() {
 }
 function scenarioText() {
   const g = group();
-  return g.desc.replace(/\bR readers\b/, readersLabel(state.readers)).replace("no readers read as fast as they can", "nobody reads")
+  return g.desc.replace(/\bR readers\b/, readersLabel(state.readers)).replace(/\bN cells\b/, readersLabel(state.readers)).replace("no readers read as fast as they can", "nobody reads")
     + (oversubscribed(g, state.readers) ? ` That is more threads than the machine has CPUs (${run().meta.threads}), so they take turns.` : "");
 }
 
@@ -646,10 +729,12 @@ function seg(host, items, current, onPick) {
 function renderControls() {
   $("#ctl-machine").hidden = state.runs.length < 2;
   seg($("#machines"), state.runs.map((r, i) => ({ id: i, label: machineLabel(r.meta) })), state.run, (i) => { state.run = i; normalize(); renderMeta(); update(); });
-  seg($("#ops"), run().groups.filter((g) => counts(g.id).length).map((g) => ({ id: g.id, label: g.title })), state.op, (id) => { state.op = id; normalize(); update(); });
+  seg($("#ops"), run().groups.filter((g) => counts(g.id).length).map((g) => ({ id: g.id, label: g.title })), state.op, (id) => { const was = byCells(); state.op = id; if (was !== byCells()) state.readers = null; normalize(); update(); });
   $("#ctl-stat").hidden = !hasEach(state.op);
   seg($("#stats"), STATS, state.stat, (id) => { state.stat = id; normalize(); update(); });
-  seg($("#readers"), counts().map((r) => ({ id: r, label: String(r) })), state.readers, (r) => { state.readers = r; update(); });
+  $("#lbl-readers").textContent = byCells() ? "Cells" : "Simultaneous readers";
+  $("#mode-rel").textContent = byCells() ? "Relative to fewest cells" : "Relative to fewest readers";
+  seg($("#readers"), counts().map((r) => ({ id: r, label: byCells() ? shortCount(r) : String(r) })), state.readers, (r) => { state.readers = r; update(); });
   for (const b of document.querySelectorAll("#scales button")) {
     b.setAttribute("aria-pressed", String(b.dataset.scale === state.scale));
     b.onclick = () => { state.scale = b.dataset.scale; update(); };
@@ -687,7 +772,8 @@ function normalize() {
   if (!STATS.some((x) => x.id === state.stat) || !hasEach(state.op)) state.stat = "median";
   const c = counts();
   if (!c.includes(state.readers)) {
-    const below = c.filter((r) => r <= (state.readers == null ? 4 : state.readers));
+    /* many cells are what that group is for: start at the most of them */
+    const below = byCells() ? c : c.filter((r) => r <= (state.readers == null ? 4 : state.readers));
     state.readers = below.length ? below[below.length - 1] : c[0];
   }
 }
@@ -1001,6 +1087,132 @@ function renderDist() {
     + (raw ? (clock ? ` Each time includes one reading of the clock (about ${fmt(clock)}): the shaded part is faster than any of them was.` : "") + " A bucket is an eighth of a doubling wide."
       : ` What timing one ${g.op} cost is taken off each time (${offs}), and one that comes out below the median is put at the median. A bucket was an eighth of a doubling wide before that.`);
 }
+/* ---------- memory held ---------- */
+/* What every subject held at most while one reader stayed in each read for the chosen time,
+   least first. Subjects whose writer waited for the reader come after the others, by the
+   writes they got done: they hold nothing because they wrote next to nothing. */
+function renderHeld() {
+  const card = $("#held-card"), times = holdTimes();
+  const shown = state.op === "write-held" && times.length > 0;
+  card.hidden = !shown;
+  if (!shown) return;
+  if (!times.includes(state.hold)) state.hold = times[times.length - 1];
+  seg($("#holds"), times.map((t) => ({ id: t, label: fmtHold(t) })), state.hold, (t) => { state.hold = t; update(); });
+  const target = run().subjects.find((s) => s.held).held.target_hz, hold = fmtHold(state.hold);
+  $("#held-title").textContent = `Memory held while a reader stays in each read for ${hold}`;
+  $("#held-desc").textContent = `One reader reads, keeps its access to the value for ${hold}, gives it up and reads again at once. Meanwhile the writer publishes ${fmtCount(target)} values per second, the same for every subject. Shown is the most memory that was allocated at once, above what was there before the writes: the old values that could not be freed yet. Lower is better.`
+    + (state.scale === "log" ? " Log scale: each labelled gridline is 10× the one before." : "");
+
+  const host = $("#held"), note = $("#held-note");
+  host.replaceChildren();
+  note.textContent = "";
+  const rows = run().subjects
+    .filter((s) => heldAt(s) && !state.hidden.has(s.kind))
+    .sort((a, b) => {
+      const av = heldAt(a), bv = heldAt(b);
+      if (!av.writer_waits !== !bv.writer_waits) return !!av.writer_waits - !!bv.writer_waits;
+      return (av.writer_waits ? bv.write_hz - av.write_hz : av.peak_bytes - bv.peak_bytes) || a.name.localeCompare(b.name);
+    });
+  if (!rows.length) {
+    host.append(el("p", { class: "note" }, "Nothing to show: every kind is hidden."));
+    return;
+  }
+
+  const W = Math.max(300, host.clientWidth);
+  const narrow = W < 560;
+  const labelW = narrow ? 116 : 190, valueW = narrow ? 64 : 250, padR = 6;
+  const colAllocs = 96, colBytes = 196;
+  const plotX = labelW + 10, plotW = W - plotX - valueW - padR - 12;
+  const rowH = 26, top = 34, H = top + rows.length * rowH + 8;
+  const bytes = rows.map((s) => heldAt(s).peak_bytes), some = bytes.filter((b) => b > 0);
+  const most = Math.max(1, ...bytes);
+  const scale = state.scale === "log" ? logScale(Math.min(most, ...some), most) : linearScale(most);
+  const x = (v) => plotX + Math.max(0, Math.min(1, scale.pos(v))) * plotW;
+
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "list", "aria-label": `Memory held while a reader stays in each read for ${hold}, least first` });
+  const majors = scale.ticks.filter((t) => t.major);
+  const every = Math.ceil(majors.length / Math.max(2, Math.floor(plotW / 62)));
+  majors.forEach((t, i) => {
+    const tx = x(t.v);
+    root.append(svg("line", { class: i === 0 && state.scale === "linear" ? "base" : "grid", x1: tx, x2: tx, y1: top - 6, y2: H - 6 }));
+    if (i % every === 0) root.append(svg("text", { class: "tick", x: tx, y: top - 12, "text-anchor": "middle" }, t.v === 0 ? "0" : fmtBytes(t.v)));
+  });
+
+  const firstWaits = rows.findIndex((s) => heldAt(s).writer_waits);
+  if (firstWaits > 0) {
+    const ry = top + firstWaits * rowH;
+    root.append(svg("line", { class: "rule", x1: 0, x2: W, y1: ry, y2: ry }));
+  }
+  rows.forEach((s, i) => {
+    const v = heldAt(s), y = top + i * rowH, cy = y + rowH / 2, color = kindColor(s.kind);
+    const row = svg("g", {
+      class: "row" + (s.name === state.pinned ? " pinned" : ""), tabindex: 0, role: "listitem",
+      "aria-label": `${s.name}: ${heldText(s)}` + holdAria(s) + batchAria(s) + (copies(s) ? ", only holds Copy values" : ""),
+    });
+    row.append(svg("rect", { class: "bg", x: 0, y: y + 1, width: W, height: rowH - 2, rx: 5 }));
+    const name = svg("text", { class: "name" + (isOurs(s.name) ? " self" : ""), x: labelW, y: cy + 4, "text-anchor": "end" }, s.name);
+    name.append(...marks(s, svgMark));
+    if (v.writer_short) name.append(svgMark("short", SHORT));
+    row.append(name);
+    if (v.peak_bytes <= 0) {
+      /* nothing held: there is no place for it on a log scale, so a ring at the left edge */
+      row.append(svg("circle", { class: "none", cx: plotX, cy, r: 4.5, stroke: color }));
+    } else if (state.scale === "log") {
+      row.append(svg("circle", { class: "dot", cx: x(v.peak_bytes), cy, r: 6, fill: color }));
+    } else {
+      const w = Math.max(1.5, x(v.peak_bytes) - plotX), h = 12, rad = Math.min(4, w);
+      row.append(svg("path", { fill: color, d: `M${plotX},${cy - h / 2} h${w - rad} a${rad},${rad} 0 0 1 ${rad},${rad} v${h - 2 * rad} a${rad},${rad} 0 0 1 ${-rad},${rad} h${-(w - rad)} z` }));
+    }
+    const vx = W - padR, ty = cy + 4;
+    if (narrow) {
+      row.append(svg("text", { class: "val", x: vx, y: ty, "text-anchor": "end" }, v.writer_waits ? `${fmtRate(v.write_hz)}/s` : fmtBytes(v.peak_bytes)));
+    } else {
+      row.append(svg("text", { class: "val" + (v.writer_waits ? " dim" : ""), x: vx - colBytes, y: ty, "text-anchor": "end" }, fmtBytes(v.peak_bytes)));
+      row.append(svg("text", { class: "val dim", x: vx - colAllocs, y: ty, "text-anchor": "end" }, fmtCount(v.peak_allocs)));
+      row.append(svg("text", { class: "val" + (v.writer_short ? "" : " dim"), x: vx, y: ty, "text-anchor": "end" }, fmtRate(v.write_hz)));
+    }
+    const show = (ev) => showHeldTip(s, ev, row);
+    row.addEventListener("pointermove", show);
+    row.addEventListener("pointerleave", hideTip);
+    row.addEventListener("focus", show);
+    row.addEventListener("blur", hideTip);
+    row.addEventListener("click", () => togglePin(s.name));
+    row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); togglePin(s.name); } });
+    root.append(row);
+  });
+  if (!narrow) {
+    root.append(svg("text", { class: "head", x: W - padR - colBytes, y: top - 12, "text-anchor": "end" }, "at most"));
+    root.append(svg("text", { class: "head", x: W - padR - colAllocs, y: top - 12, "text-anchor": "end" }, "allocations"));
+    root.append(svg("text", { class: "head", x: W - padR, y: top - 12, "text-anchor": "end" }, "writes/s"));
+  }
+  host.append(root);
+  fitNames(root, "text.name", labelW - 4);
+
+  const notes = [];
+  const short = rows.filter((s) => heldAt(s).writer_short && !heldAt(s).writer_waits);
+  if (short.length) notes.push(`${SHORT} The writer did not reach ${fmtRate(target)} writes per second: ${short.map((s) => `${s.name} (${fmtRate(heldAt(s).write_hz)})`).join(", ")}.`);
+  if (firstWaits >= 0) notes.push(`Below the dashed line the writer waits for the reader to leave, and wrote about once per read. These hold nothing because they wrote next to nothing, and are in the order of the writes they got done.`);
+  if (rows.some((s) => heldAt(s).peak_bytes <= 0)) notes.push("A ring at the left edge is a subject that held nothing more than before.");
+  if (rows.some((s) => s.name === "baseline-leak")) notes.push("baseline-leak never frees anything: what it holds is everything written during the run.");
+  const missing = run().subjects.filter((s) => !heldAt(s) && !state.hidden.has(s.kind)).map((s) => s.name);
+  if (missing.length) notes.push(`Not measured here: ${missing.join(", ")}.`);
+  note.textContent = notes.join(" ");
+  holdKey(note, rows);
+}
+function showHeldTip(s, ev, anchor) {
+  const v = heldAt(s);
+  const tip = tipHead(s, `${fmtBytes(v.peak_bytes)} held at most`);
+  const dl = el("dl");
+  const add = (k, v) => { dl.append(el("dt", {}, k), el("dd", {}, v)); };
+  add("Allocations", fmtCount(v.peak_allocs));
+  add("Writes", `${fmtRate(v.write_hz)} per second` + (v.writer_short ? `, short of ${fmtRate(s.held.target_hz)}` : "") + (v.writer_waits ? ": the writer waits for the reader" : ""));
+  for (const h of holdTimes()) if (h !== state.hold && heldText(s, h)) add(`Reader holding ${fmtHold(h)}`, heldText(s, h));
+  add("Kind", kindLabel(s.kind));
+  if (idleText(s)) add("Idle reader", idleText(s));
+  if (restText(s)) add("Idle writer", restText(s));
+  tip.append(dl, el("p", { class: "t-desc" }, s.desc));
+  placeTip(ev, anchor);
+}
 function fitNames(root, sel, max) {
   for (const t of root.querySelectorAll(sel)) {
     if (t.getComputedTextLength() > max) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
@@ -1015,8 +1227,12 @@ function togglePin(name) {
 function renderScaling() {
   const g = group(), cs = counts(), rel = state.mode === "rel";
   const first = cs[0];
-  $("#scaling-title").textContent = `${g.title}: how the ${what(g)} changes with the number of readers`;
-  $("#scaling-desc").textContent = rel
+  const cells = byCells();
+  $("#scaling-title").textContent = `${g.title}: how the ${what(g)} changes with the number of ${cells ? "cells" : "readers"}`;
+  $("#scaling-desc").textContent = cells
+    ? (rel ? `Each line is one subject, divided by its own time with ${readersLabel(first)}. ` : "Each line is one subject. ")
+      + "A line rises where the cells, and what a reader keeps for them, stop fitting into a cache: the less a read touches, and the smaller a cell is, the later and the less."
+    : rel
     ? `Each line is one subject, divided by its own time with ${readersLabel(first)}. A flat line at 1× scales perfectly.`
     : "Each line is one subject. A flat line scales perfectly; a rising line means readers get in each other's (or the writer's) way.";
 
@@ -1031,7 +1247,7 @@ function renderScaling() {
     if (pts.length >= 2) lines.push({ s, pts });
   }
   if (cs.length < 2 || !lines.length) {
-    host.append(el("p", { class: "note" }, "Not enough reader counts were measured on this machine to draw a trend."));
+    host.append(el("p", { class: "note" }, `Not enough ${cells ? "numbers of cells" : "reader counts"} were measured on this machine to draw a trend.`));
     $("#scaling-note").textContent = "";
     return;
   }
@@ -1048,7 +1264,7 @@ function renderScaling() {
   const tickFmt = rel ? fmtRelTick : fmtTick;
 
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img",
-    "aria-label": `${g.title}: ${what(g)} against the number of readers, one line per subject. The table below has the same values.` });
+    "aria-label": `${g.title}: ${what(g)} against the number of ${cells ? "cells" : "readers"}, one line per subject. The table below has the same values.` });
 
   const majors = scale.ticks.filter((t) => t.major).length;
   scale.ticks.forEach((t, i) => {
@@ -1057,9 +1273,9 @@ function renderScaling() {
     if (t.major || majors <= 3) root.append(svg("text", { class: "tick", x: padL - 8, y: ty + 4, "text-anchor": "end" }, tickFmt(t.v)));
   });
   for (const r of cs) {
-    root.append(svg("text", { class: "tick", x: xs(r), y: top + plotH + 18, "text-anchor": "middle" }, String(r)));
+    root.append(svg("text", { class: "tick", x: xs(r), y: top + plotH + 18, "text-anchor": "middle" }, cells ? shortCount(r) : String(r)));
   }
-  root.append(svg("text", { class: "axis-title", x: padL + plotW / 2, y: top + plotH + 38, "text-anchor": "middle" }, "simultaneous readers"));
+  root.append(svg("text", { class: "axis-title", x: padL + plotW / 2, y: top + plotH + 38, "text-anchor": "middle" }, cells ? "cells" : "simultaneous readers"));
   if (cs.includes(state.readers)) {
     root.append(svg("line", { class: "cur", x1: xs(state.readers), x2: xs(state.readers), y1: top, y2: top + plotH }));
   }
@@ -1116,7 +1332,7 @@ function renderScaling() {
   const ours = lines.map((l) => l.s.name).filter(isOurs);
   const oursText = ours.length > 1 ? `${ours.slice(0, -1).join(", ")} and ${ours[ours.length - 1]} are` : `${ours[0]} is`;
   const notes = [(ours.length ? `${oursText} always drawn in full. ` : "") + "Point at a line for its numbers, click to pin it."];
-  if (dropped.length) notes.push(`No trend for: ${dropped.join(", ")} (fewer than two reader counts).`);
+  if (dropped.length) notes.push(`No trend for: ${dropped.join(", ")} (fewer than two ${cells ? "numbers of cells" : "reader counts"}).`);
   $("#scaling-note").textContent = notes.join(" ");
   holdKey($("#scaling-note"), lines.map((l) => l.s).filter((x) => strong(x.name)));
 }
@@ -1163,6 +1379,8 @@ function showRowTip(s, ratio, ev, anchor) {
   if (ratio && s.name !== SELF) add(state.stat === "median" ? "vs local-rcu" : `vs local-rcu, ${statLabel(state.stat)}`, ratio >= 1 ? `${fmtRatio(ratio)} slower` : `${fmtRatio(1 / ratio)} faster`);
   add("Kind", kindLabel(s.kind));
   if (copies(s)) add("Values", "Copy types only; a read copies the value out");
+  if (byCells() && cellText(s)) add("A cell", cellText(s));
+  if (state.op === "write-held") for (const h of holdTimes()) if (heldText(s, h)) add(`Reader holding ${fmtHold(h)}`, heldText(s, h));
   if (idleText(s)) add("Idle reader", idleText(s));
   if (restText(s)) add("Idle writer", restText(s));
   tip.append(dl, el("p", { class: "t-desc" }, s.desc));
@@ -1224,9 +1442,22 @@ function renderTable() {
     text: () => (x.id === "max" ? `The slowest ${group().op}` : `${x.label} of the ${group().op}s took no longer`) + `, with ${readersLabel(state.readers)}.`,
     mark: () => null,
   }));
+  /* what belongs to the operation shown: the memory of a cell, or what piles up behind a reader */
+  const own = [];
+  if (byCells() && run().subjects.some((s) => s.cell)) own.push({
+    id: "cell-bytes", label: "Memory per cell", fmt: fmtBytes, val: (s) => (s.cell ? s.cell.bytes : null),
+    text: (s) => `A cell takes ${cellText(s)}.`, mark: () => null,
+  });
+  if (state.op === "write-held") for (const h of holdTimes()) own.push({
+    id: `held-${h}`, label: `Memory held at most, reader holding ${fmtHold(h)}`, fmt: fmtBytes,
+    val: (s) => (heldAt(s, h) ? heldAt(s, h).peak_bytes : null),
+    text: (s) => `With a reader that stays in each read for ${fmtHold(h)}: ${heldText(s, h)}.`,
+    mark: () => null, short: (s) => heldAt(s, h).writer_short,
+  });
   for (const c of tailCols) mk(c.label, c.id);
+  for (const c of own) mk(c.label, c.id);
   for (const c of extra) mk(c.label, c.id);
-  const more = [...tailCols, ...extra];
+  const more = [...tailCols, ...own, ...extra];
   thead.append(tr);
 
   const subjects = run().subjects.filter((s) => !state.hidden.has(s.kind));
@@ -1270,21 +1501,26 @@ function renderTable() {
     }
     for (const c of more) {
       const v = c.val(s);
-      const td = el("td", {}, v != null ? (c.time ? fmt(v) : fmtCount(v)) : "—");
+      const td = el("td", {}, v != null ? (c.fmt ? c.fmt(v) : c.time ? fmt(v) : fmtCount(v)) : "—");
       if (v == null) td.classList.add("none");
       else td.title = c.text(s);
+      if (v != null && c.short && c.short(s)) td.append(htmlMark("short", SHORT));
       if (c.mark(s)) td.classList.add(c.mark(s));
       row.append(td);
     }
     row.addEventListener("click", () => togglePin(s.name));
     tbody.append(row);
   }
-  $("#table-title").textContent = `${group().title}: all reader counts`;
+  $("#table-title").textContent = `${group().title}: all ${byCells() ? "numbers of cells" : "reader counts"}`;
   const desc = $("#table-desc");
   desc.textContent = "Median time per operation. Click a column to sort by it, click a row to pin it in the charts.";
   if (tailCols.length) desc.append(` The columns after the reader counts are the slow ${group().op}s with ${readersLabel(state.readers)}: the time 99% and 99.9% of them stayed within, and the slowest one.`);
   if (subjects.some((s) => Object.values(series(s, state.op)).some((v) => v.writer_short))) {
     desc.append(` ${SHORT} The writer did not reach ${fmtRate(group().write_hz)} writes per second; hover for what it reached.`);
+  }
+  if (own.some((c) => c.id === "cell-bytes")) desc.append(" “Memory per cell” is what each cell allocates: the cell, its value (32 bytes), and the handles of its writer and of one reader.");
+  if (own.some((c) => c.short)) {
+    desc.append(` “Memory held at most” is the most memory allocated at once, above what was there before, while a reader stays in each read for that long and the writer is held to ${fmtRate(run().subjects.find((s) => s.held).held.target_hz)} writes per second; ${SHORT} there marks a writer that did not reach that rate.`);
   }
   if (extra.length) {
     const w = run().subjects.find((s) => s.idle).idle.writes;
@@ -1298,6 +1534,7 @@ function update() {
   renderControls();
   renderChart();
   renderDist();
+  renderHeld();
   renderScaling();
   renderTable();
   const p = new URLSearchParams();
@@ -1308,6 +1545,7 @@ function update() {
   if (state.scale !== "log") p.set("scale", state.scale);
   if (state.timing !== "corrected") p.set("t", state.timing);
   if (state.mode !== "abs") p.set("y", state.mode);
+  if (state.op === "write-held" && state.hold != null) p.set("hold", state.hold);
   if (state.pinned) p.set("pin", state.pinned);
   history.replaceState(null, "", "#" + p.toString());
 }
@@ -1322,6 +1560,7 @@ function restore() {
   if (p.get("scale") === "linear") state.scale = "linear";
   if (p.get("t") === "raw") state.timing = "raw";
   if (p.get("y") === "rel") state.mode = "rel";
+  if (p.get("hold")) state.hold = +p.get("hold");
   const pin = p.get("pin");
   if (pin && run().subjects.some((x) => x.name === pin)) state.pinned = pin;
 }
@@ -1339,7 +1578,7 @@ fetch("results.json", { cache: "no-cache" })
     let w = $("#chart").clientWidth;
     new ResizeObserver(() => {
       const nw = $("#chart").clientWidth;
-      if (nw !== w) { w = nw; hideTip(); renderChart(); renderDist(); renderScaling(); }
+      if (nw !== w) { w = nw; hideTip(); renderChart(); renderDist(); renderHeld(); renderScaling(); }
     }).observe($("#chart"));
   })
   .catch((e) => {

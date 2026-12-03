@@ -13,6 +13,7 @@ impl Subject for SeqLock {
     const COPY_ONLY: bool = true;
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::new(init), readers)

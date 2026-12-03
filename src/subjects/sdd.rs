@@ -13,6 +13,7 @@ impl Subject for Sdd {
     const DESC: &'static str = "AtomicOwned; a Guard per read, a Guard and a swap per write.";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::new(init), readers)

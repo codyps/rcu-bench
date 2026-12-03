@@ -12,6 +12,7 @@ impl Subject for CowCell {
         "CowCell::read, write transaction + commit (two mutexes and an Arc).";
     type Writer = Arc<Cell>;
     type Reader = Arc<Cell>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(Cell::new(init), readers)

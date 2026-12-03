@@ -9,6 +9,7 @@ impl Subject for TokioWatch {
     const DESC: &'static str = "Receiver::borrow, Sender::send_replace.";
     type Writer = watch::Sender<Val>;
     type Reader = watch::Receiver<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let (tx, rx) = watch::channel(init);

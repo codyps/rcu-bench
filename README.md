@@ -29,7 +29,9 @@ the number of CPUs by default, 0 for none. `RCU_BENCH_MAX_IDLE` caps the number 
 readers in `write-idle`, 64 by default. `RCU_BENCH_WRITE_HZ` sets the writes
 per second in `read-paced`, 1,000,000 by default. `RCU_BENCH_HOLD_US` sets the
 microseconds a reader stays in each read in `write-held`, 10 by default; set
-it for `report` as well, which names the group after it.
+it for `report` as well, which names the group after it. `RCU_BENCH_MAX_CELLS`
+caps the number of cells in `read-cells`, 100,000 by default (1,000,000 is
+measured too if the cap allows it).
 
 To look at your own run in the results page:
 
@@ -58,6 +60,17 @@ up to the cap), so the results show how each subject scales:
 
 The groups with a writer stop one reader short of the cap, so the writer has a
 CPU of its own.
+
+One more group has a single reader, and is measured for a range of numbers of
+cells `N` (1, 1,000, 10,000, 100,000) instead:
+
+| Group | Threads | Reported |
+|---|---|---|
+| `read-cells` | one reader, N cells, no writer | time per read of one of the cells, in no order |
+
+`report` adds two measurements of memory to these timings: what a subject holds
+while a reader stays in a read, and what a cell takes. Both are described
+below.
 
 `read-writer` and `write` are measured once more with twice as many readers
 as there are CPUs. The threads then take turns, and the scheduler takes a
@@ -123,7 +136,54 @@ the old value aside pays nothing extra, and a reader that holds an `Arc` or a
 copy does not hold the writer up at all. A lock that lets a waiting writer in
 ahead of the readers can look cheap here with several readers: the writer
 then gets many writes done while the readers are still being woken up. What
-the old values that pile up meanwhile cost in memory is not measured.
+the old values that pile up meanwhile cost in memory is measured apart from the
+timings, as follows.
+
+`report` measures the memory that is held while a reader stays in a read. One
+reader reads, keeps its access to the value for 1 ms (and, in a second run, for
+100 ms), gives it up, and reads again at once. Meanwhile the writer publishes
+100,000 values per second, the same for every subject, for ten such reads (half
+a second at least). Counted is the most that was allocated at once, in
+allocations and in bytes, above what was there before the writes, and the
+writes per second the writer got done. There are three sorts of result:
+
+- A subject that sets old values aside until the reader has left holds as many
+  as were written during one read: about 100 with 1 ms, about 10,000 with
+  100 ms, and without a bound for a reader that never leaves.
+- A subject that only keeps what the reader has in its hands (an `Arc`, a
+  hazard pointer) holds a value or two, however long the reader stays.
+- A subject whose writer waits for the reader holds nothing, and writes about
+  once per read. The report marks these ‡ and the page lists them after the
+  others: what they hold cannot be compared with the rest.
+
+† marks a writer that did not reach 90% of the rate without waiting for the
+reader: its writes got slower as the old values piled up.
+
+The page shows this below the chart of `write-held`, and in its table.
+
+In `read-cells` there is one reader, no writer, and N cells instead of one.
+Every cell is an allocation of its own, as it would be as a part of whatever it
+belongs to, and holds a value of its own. The reader has what it needs to read
+any of them: for most subjects a reader handle per cell; a subject that a
+program would give something for all of its cells together has that once (the
+`Collector` of `seize` and of `basedrop`, the `HazardPointer` of `haphazard`).
+The reader reads one cell after the other, in no order, and which cell comes
+next depends on the value it just read. So no read can start before the one
+before it is done, and the time per read is the time of one read from start to
+end. (Without that, the processor works on a dozen reads at once and waits for
+the memory of all of them together.)
+
+With one cell this is `read` with one reader, plus the few steps that pick the
+next cell. With many cells, what a read touches is no longer in the nearest
+cache: the reader's handle, the cell, the value, and whatever else the subject
+looks at. A read then costs about as many trips to memory as it touches places,
+and the more memory a cell takes, the sooner the cells stop fitting into each
+level of cache. `report` measures that memory as well: it makes 10,000 cells,
+reads each once, and divides what that allocated by their number. This counts
+the cell, its value (32 bytes), and the handles its writer and its one reader
+keep for it. The page shows it in the table of `read-cells`.
+`read-cells` is not run once more with every read timed on its own: a read
+there is slow for every subject, by design, and the median is what it is for.
 
 A read includes getting access (guard, lock, `Arc` clone, ...), looking at the
 value, and releasing access again. A write includes allocating the new value
@@ -194,8 +254,17 @@ Not included:
 - The writer in `read-writer` publishes continuously, and the readers in
   `write` read continuously. Both are far from a typical "read mostly" load.
 - Except in `write-held`, readers release access right after every read. And
-  `write-held` only has readers that hold on for microseconds: nothing
-  measures a reader that keeps a guard for seconds, or that never lets go.
+  `write-held` only has readers that hold on for microseconds. The memory held
+  is measured with a reader that stays for up to 100 ms; nothing measures one
+  that keeps a guard for seconds, or that never lets go.
+- The memory held while a reader stays in a read is what the allocator was
+  asked for, not what the process got from the system, and it is the peak of a
+  short run.
+- `read-cells` has no writer and a single reader: it shows what a read costs
+  when nothing it needs is in the cache, not how readers of many cells get in
+  each other's way. The cells are made one after the other by one thread, so
+  the allocator puts each cell next to its value; a program that makes them
+  over time has them further apart.
 - `report` does check what a reader that has gone *idle* holds back: the
   writer publishes a value, one reader reads it and then does nothing, and
   the writer publishes 100,000 more. It then counts the allocations made by
@@ -231,7 +300,7 @@ runs with [`scripts/merge_results.py`](scripts/merge_results.py), and publishes
 
 Those runners have 4 CPUs and noisy neighbours, so the sweep is short (up to 4
 readers alone, 3 beside a writer, and 8 for the oversubscribed run) and the numbers are rougher than a run on a
-quiet machine. Each group runs as its own process, because `baseline-leak`
+quiet machine. `read-cells` goes up to 100,000 cells there. Each group runs as its own process, because `baseline-leak`
 never frees a value and one process for all groups runs out of memory there.
 
 To add a self-hosted machine, register a runner for this repository and set the
@@ -243,7 +312,12 @@ on pushes to `main`, on a schedule and by hand, never for pull requests.
 
 1. Add the crate to `Cargo.toml` and a module in `src/subjects/` implementing
    `Subject` (name, kind, a one-line description, and the three operations:
-   `new`, `read_with` and `write`).
+   `new`, `read_with` and `write`). For `read-cells` put `crate::per_cell!();`
+   into the `impl`, which gives every cell a reader handle of its own. If a
+   program with many cells would share something among them (a collector, say),
+   write `Cells`, `new_cells` and `read_cell` by hand instead, as
+   `src/subjects/seize.rs` does.
 2. List it in `for_each_subject!` in `src/lib.rs`.
    Set `COPY_ONLY` if the crate can only hold `Copy` values.
-3. `cargo test --release` checks it sequentially and concurrently.
+3. `cargo test --release` checks it sequentially, concurrently, and as many
+   cells.

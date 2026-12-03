@@ -16,6 +16,7 @@ impl Subject for Leak {
         "AtomicPtr whose old values are never freed. The floor: one atomic load per read.";
     type Writer = Arc<AtomicPtr<Val>>;
     type Reader = Arc<AtomicPtr<Val>>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         super::share(AtomicPtr::new(Box::into_raw(Box::new(init))), readers)

@@ -8,6 +8,7 @@ impl Subject for ReadCopyUpdate {
     const DESC: &'static str = "Reader::read, Rcu::write.";
     type Writer = ::read_copy_update::Rcu<Val>;
     type Reader = ::read_copy_update::Reader<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         let mut w = ::read_copy_update::Rcu::new(init);

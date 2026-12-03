@@ -10,6 +10,7 @@ impl Subject for TripleBuffer {
     const MAX_READERS: usize = 1;
     type Writer = ::triple_buffer::Input<Val>;
     type Reader = ::triple_buffer::Output<Val>;
+    crate::per_cell!();
 
     fn new(init: Val, readers: usize) -> (Self::Writer, Vec<Self::Reader>) {
         assert!(readers <= 1);

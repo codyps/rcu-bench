@@ -201,6 +201,9 @@ and whatever the crate does about the old one.
 | `std-rwlock` | std | `Arc<RwLock<T>>`, read in place under the lock |
 | `std-rwlock-arc` | std | `RwLock<Arc<T>>`, clone the `Arc` under the lock |
 | `std-mutex-arc` | std | `Mutex<Arc<T>>`, clone the `Arc` under the lock |
+| `parking-lot-rwlock` | `parking_lot` | `Arc<RwLock<T>>`, read in place under the lock |
+| `parking-lot-rwlock-arc` | `parking_lot` | `RwLock<Arc<T>>`, clone the `Arc` under the lock |
+| `parking-lot-mutex-arc` | `parking_lot` | `Mutex<Arc<T>>`, clone the `Arc` under the lock |
 | `tokio-watch` | `tokio` | `Receiver::borrow`, `Sender::send_replace` |
 | `triple_buffer` | `triple_buffer` | `Output::read`, `Input::write`. One reader only, so it has no results above R = 1 |
 | `left-right` | `left-right` | the value is the data structure, the only operation replaces it; `append` + `publish` per write |

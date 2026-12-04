@@ -226,6 +226,9 @@ macro_rules! for_each_subject {
         $m!($crate::subjects::std_locks::RwLockVal);
         $m!($crate::subjects::std_locks::RwLockArc);
         $m!($crate::subjects::std_locks::MutexArc);
+        $m!($crate::subjects::parking_lot::RwLockVal);
+        $m!($crate::subjects::parking_lot::RwLockArc);
+        $m!($crate::subjects::parking_lot::MutexArc);
         $m!($crate::subjects::tokio_watch::TokioWatch);
         $m!($crate::subjects::triple_buffer::TripleBuffer);
         $m!($crate::subjects::left_right::LeftRight);

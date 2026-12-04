@@ -639,6 +639,7 @@ dependencies = [
  "left-right",
  "local-rcu",
  "local-rcu-left-right",
+ "parking_lot",
  "rcu_cell",
  "read-copy-update",
  "regex",

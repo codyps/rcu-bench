@@ -404,11 +404,19 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "local-rcu"
-version = "1.2.0"
-source = "git+https://github.com/codyps/local-rcu#860958fdff9a79422585dfb899e143a4faf2cb10"
+version = "1.2.1"
+source = "git+https://github.com/codyps/local-rcu#2b5297c132369894574c610329c4e2cada62d6c8"
 dependencies = [
  "loom 0.7.3",
  "slab",
+]
+
+[[package]]
+name = "local-rcu-left-right"
+version = "0.1.0"
+source = "git+https://github.com/codyps/local-rcu#2b5297c132369894574c610329c4e2cada62d6c8"
+dependencies = [
+ "local-rcu",
 ]
 
 [[package]]
@@ -630,6 +638,7 @@ dependencies = [
  "kovan",
  "left-right",
  "local-rcu",
+ "local-rcu-left-right",
  "rcu_cell",
  "read-copy-update",
  "regex",

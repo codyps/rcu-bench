@@ -14,6 +14,7 @@ pub mod keepcalm;
 pub mod kovan;
 pub mod left_right;
 pub mod local_rcu;
+pub mod local_rcu_left_right;
 pub mod rcu_cell;
 pub mod read_copy_update;
 pub mod sdd;

@@ -197,6 +197,7 @@ and whatever the crate does about the old one.
 | `local-rcu` | `local-rcu` | `Reader::read`, `Writer::write` |
 | `local-rcu-cached` | `local-rcu` | `cached::CachedReader::read` (stays in its read section between reads), `Writer::write` |
 | `local-rcu-batched` | `local-rcu` | `Reader::read`, `Writer::write_nosync` (a pointer store that leaves the readers alone); old values are scanned for and collected in batches (`try_sync`) once every 128 writes, the way an epoch collector does |
+| `local-rcu-left-right` | `local-rcu-left-right` | `left-right` built on `local-rcu` (two copies of the value, the writer waits for the readers to leave the old one); used as `left-right` is: the only operation replaces the value, `append` + `publish` per write |
 | `std-rwlock` | std | `Arc<RwLock<T>>`, read in place under the lock |
 | `std-rwlock-arc` | std | `RwLock<Arc<T>>`, clone the `Arc` under the lock |
 | `std-mutex-arc` | std | `Mutex<Arc<T>>`, clone the `Arc` under the lock |

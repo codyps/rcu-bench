@@ -414,7 +414,7 @@ const KINDS = [
 /* the subject every ratio is measured against */
 const SELF = "local-rcu";
 /* subjects that are emphasised everywhere: local-rcu itself and its other readers */
-const OURS = new Set([SELF, "local-rcu-cached", "local-rcu-batched"]);
+const OURS = new Set([SELF, "local-rcu-cached", "local-rcu-batched", "local-rcu-left-right"]);
 const isOurs = (name) => OURS.has(name);
 /* marks for what a subject's idle readers keep from being collected */
 const HOLD = { all: "◆", one: "◇" };

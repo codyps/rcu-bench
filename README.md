@@ -208,7 +208,7 @@ and whatever the crate does about the old one.
 | `triple_buffer` | `triple_buffer` | `Output::read`, `Input::write`. One reader only, so it has no results above R = 1 |
 | `left-right` | `left-right` | the value is the data structure, the only operation replaces it; `append` + `publish` per write |
 | `swmr-cell` | `swmr-cell` | `LocalReader::pin`, `SwmrCell::store` |
-| `swmr-cell-read-preferred` | `swmr-cell` | the same, built with `read_preferred()` |
+| `swmr-cell-read-preferred` | `swmr-cell` | the same, with the `Accelerated` barrier backend (`read_preferred()` before 0.4) |
 | `read-copy-update` | `read-copy-update` | `Reader::read`, `Rcu::write` |
 | `arc-swap` | `arc-swap` | `load()` |
 | `arc-swap-load_full` | `arc-swap` | `load_full()` |
